@@ -71,6 +71,14 @@ ENV MIX_ENV="prod"
 
 COPY --from=builder --chown=nobody:root /app/_build/${MIX_ENV}/rel/melody_studio ./
 
+# Uploaded audio lives in /app/uploads, which the deploy mounts as a volume so
+# that it stays across deploys. The app serves it from priv/static/uploads.
+RUN mkdir -p /app/uploads \
+  && chown nobody:root /app/uploads \
+  && for dir in /app/lib/melody_studio-*/priv/static; do \
+       rm -rf "$dir/uploads" && ln -s /app/uploads "$dir/uploads"; \
+     done
+
 USER nobody
 
 EXPOSE 4000

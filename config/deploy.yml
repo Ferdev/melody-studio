@@ -46,6 +46,14 @@ env:
   secret:
     - SECRET_KEY_BASE
     - DATABASE_URL
+    # Optional. Without them the app keeps its AI arranger and generated
+    # instrument tracks off. Add them as GitHub Actions secrets to turn them on.
+    - ANTHROPIC_API_KEY
+    - REPLICATE_API_TOKEN
+
+# Uploaded audio. The volume keeps it when a new container replaces the old one.
+volumes:
+  - melody-studio-uploads:/app/uploads
 
 accessories:
   postgres:
