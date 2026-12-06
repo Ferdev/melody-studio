@@ -13,4 +13,8 @@ defmodule MelodyStudioWeb.PageControllerTest do
     html = conn |> log_in_user(user_fixture()) |> get(~p"/") |> html_response(200)
     assert html =~ "Go to my songs"
   end
+
+  test "GET /up answers ok for the deploy health check", %{conn: conn} do
+    assert conn |> get(~p"/up") |> text_response(200) == "ok"
+  end
 end

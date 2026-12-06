@@ -17,6 +17,11 @@ defmodule MelodyStudioWeb.Router do
     plug :accepts, ["json"]
   end
 
+  # Health check of the deploy proxy. It has no pipeline, so it needs no session.
+  scope "/", MelodyStudioWeb do
+    get "/up", PageController, :up
+  end
+
   scope "/", MelodyStudioWeb do
     pipe_through :browser
 
