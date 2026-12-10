@@ -1,0 +1,108 @@
+# Forgejo Actions copy of .github/workflows/ci.yml. It runs the same checks.
+# What differs from the GitHub file:
+# - The job runs on the self-hosted runner pool of git.ferdev.com, because
+#   Forgejo has no hosted runners. "ubuntu-24" must stay the last label: the
+#   runner takes ImageOS (ubuntu24) from it, and erlef/setup-beam needs it.
+# - The runner does not start `services:`, so steps start PostgreSQL 16 with
+#   `docker run` on 127.0.0.1:5432, wait until it accepts connections, and
+#   remove the container at the end of the job.
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests
+    runs-on: [self-hosted, linux, x64, apps-shared, ubuntu-24]
+    timeout-minutes: 20
+
+    env:
+      MIX_ENV: test
+
+      # The test database runs in this container (see the steps below).
+      PG_CONTAINER: melody-studio-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}-test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same image, user and password as the `postgres` service of the GitHub
+      # workflow. config/test.exs connects to localhost:5432.
+      - name: Start PostgreSQL
+        run: |
+          docker run -d --name "$PG_CONTAINER" \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -p 127.0.0.1:5432:5432 \
+            postgres:16
+
+      - name: Wait for PostgreSQL
+        run: |
+          for attempt in $(seq 1 30); do
+            if docker exec "$PG_CONTAINER" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+              echo "PostgreSQL is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::PostgreSQL did not become ready in 60 seconds."
+          docker logs "$PG_CONTAINER" || true
+          exit 1
+
+      # mise.toml is the single place where the project pins its Erlang and
+      # Elixir versions, so CI reads them from there.
+      - name: Read tool versions from mise.toml
+        id: versions
+        run: |
+          otp=$(sed -n 's/^erlang *= *"\(.*\)"/\1/p' mise.toml)
+          elixir=$(sed -n 's/^elixir *= *"\([^"-]*\).*"/\1/p' mise.toml)
+          if [ -z "$otp" ] || [ -z "$elixir" ]; then
+            echo "::error file=mise.toml::Could not read the erlang and elixir versions from mise.toml"
+            exit 1
+          fi
+          echo "otp=$otp" >> "$GITHUB_OUTPUT"
+          echo "elixir=$elixir" >> "$GITHUB_OUTPUT"
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ steps.versions.outputs.otp }}
+          elixir-version: ${{ steps.versions.outputs.elixir }}
+          version-type: strict
+
+      - name: Cache Mix dependencies and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: mix-${{ runner.os }}-otp${{ steps.versions.outputs.otp }}-elixir${{ steps.versions.outputs.elixir }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            mix-${{ runner.os }}-otp${{ steps.versions.outputs.otp }}-elixir${{ steps.versions.outputs.elixir }}-
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      # The steps below run the same checks as the project's `mix precommit`
+      # alias, without rewriting any files.
+      - name: Compile (warnings are errors)
+        run: mix compile --warnings-as-errors
+
+      - name: Check for unused dependencies in mix.lock
+        run: mix deps.unlock --check-unused
+
+      - name: Check formatting
+        run: mix format --check-formatted
+
+      - name: Run tests
+        run: mix test
+
+      - name: Remove PostgreSQL
+        if: always()
+        run: docker rm -f "$PG_CONTAINER" || true
