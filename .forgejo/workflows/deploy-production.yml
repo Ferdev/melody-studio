@@ -1,0 +1,83 @@
+# Forgejo Actions copy of .github/workflows/deploy-production.yml. It deploys
+# the same app to the same server with Kamal.
+# What differs from the GitHub file:
+# - The job runs on the self-hosted runner pool of git.ferdev.com, because
+#   Forgejo has no hosted runners. "ubuntu-24" must stay the last label: the
+#   runner takes ImageOS (ubuntu24) from it.
+# - The image goes to the Forgejo registry as git.ferdev.com/fer/melody-studio,
+#   not to the GitHub registry. Kamal logs in with the KAMAL_REGISTRY_USERNAME variable and
+#   the KAMAL_REGISTRY_PASSWORD secret, not with the GitHub token.
+#   config/deploy.yml reads the registry and the image from KAMAL_REGISTRY_SERVER
+#   and KAMAL_IMAGE.
+# - The Docker build has no layer cache. The GitHub file uses the GitHub
+#   Actions cache through crazy-max/ghaction-github-runtime, which Forgejo does
+#   not have, so KAMAL_BUILDER_CACHE=none removes the cache from deploy.yml.
+# - The SSH agent socket is in /tmp, because the job directory (/w/<id>/...)
+#   can make a Unix socket path too long.
+# - No `packages: write` permission: the GitHub token does not push the image.
+name: Deploy production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to melody-studio.ferdev.com
+    runs-on: [self-hosted, linux, x64, apps-shared, ubuntu-24]
+    timeout-minutes: 30
+    env:
+      KAMAL_REGISTRY_SERVER: git.ferdev.com
+      KAMAL_IMAGE: fer/melody-studio
+      KAMAL_BUILDER_CACHE: none
+      KAMAL_REGISTRY_USERNAME: ${{ vars.KAMAL_REGISTRY_USERNAME }}
+      KAMAL_REGISTRY_PASSWORD: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
+      SECRET_KEY_BASE: ${{ secrets.SECRET_KEY_BASE }}
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+      # Optional: empty when the secret does not exist.
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      REPLICATE_API_TOKEN: ${{ secrets.REPLICATE_API_TOKEN }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Install Kamal
+        run: gem install kamal -v 2.12.0 --no-document
+
+      - name: Load the deploy key
+        env:
+          KAMAL_SSH_KEY: ${{ secrets.KAMAL_SSH_KEY }}
+        run: |
+          eval "$(ssh-agent -a "/tmp/kamal-ssh-${GITHUB_RUN_ID}.sock" -s)"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          printf '%s\n' "$KAMAL_SSH_KEY" | ssh-add -
+
+      - name: Trust the server host key
+        run: |
+          mkdir -p ~/.ssh
+          echo "65.21.83.80 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHUx8Pnvpfq5YI/RA7gFpUw1HLeR+xWjQ2lqG06495TL" >> ~/.ssh/known_hosts
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Start the database (only when it does not exist yet)
+        run: kamal accessory boot postgres
+
+      - name: Build and deploy
+        run: kamal deploy
+
+      - name: Check the live site
+        run: curl --fail --silent --show-error --output /dev/null --retry 5 --retry-delay 5 --retry-all-errors --max-time 20 https://melody-studio.ferdev.com

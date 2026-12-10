@@ -1,9 +1,13 @@
 # Kamal deploy configuration of Melody Studio.
-# The "Deploy production" GitHub Actions workflow runs `kamal deploy` with it.
+# The "Deploy production" workflow runs `kamal deploy` with it, on GitHub
+# Actions (.github/workflows) or on Forgejo Actions (.forgejo/workflows).
+# KAMAL_REGISTRY_SERVER, KAMAL_IMAGE and KAMAL_BUILDER_CACHE choose the
+# registry, the image and the build cache. Without them the values are the
+# GitHub ones (ghcr.io/ferdev/melody-studio with the GitHub Actions cache).
 # The server runs a shared kamal-proxy that serves several apps; this file
 # only adds the melody-studio service and its database to it.
 service: melody-studio
-image: ferdev/melody-studio
+image: <%= ENV.fetch("KAMAL_IMAGE", "ferdev/melody-studio") %>
 
 servers:
   web:
@@ -26,7 +30,7 @@ proxy:
 deploy_timeout: 90
 
 registry:
-  server: ghcr.io
+  server: <%= ENV.fetch("KAMAL_REGISTRY_SERVER", "ghcr.io") %>
   username:
     - KAMAL_REGISTRY_USERNAME
   password:
@@ -34,9 +38,11 @@ registry:
 
 builder:
   arch: amd64
+<% if ENV.fetch("KAMAL_BUILDER_CACHE", "gha") == "gha" %>
   cache:
     type: gha
     options: mode=max
+<% end %>
 
 env:
   clear:
