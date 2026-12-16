@@ -8,8 +8,8 @@ defmodule MelodyStudio.Studio do
 
   alias MelodyStudio.Repo
   alias MelodyStudio.Accounts.Scope
-  alias MelodyStudio.Storage
-  alias MelodyStudio.Studio.{Melody, Song, Track}
+  alias MelodyStudio.{AI, Stems, Storage}
+  alias MelodyStudio.Studio.{Melody, Song, Take, Track}
   alias MelodyStudio.Workers.{ArrangeSong, GenerateStem}
 
   ## PubSub
@@ -37,7 +37,7 @@ defmodule MelodyStudio.Studio do
     Song
     |> where(user_id: ^user.id, id: ^id)
     |> Repo.one!()
-    |> Repo.preload([:melody, :tracks])
+    |> Repo.preload([:melody, :tracks, :takes])
   end
 
   @doc false
@@ -152,10 +152,13 @@ defmodule MelodyStudio.Studio do
   Checks that the song has what the AI needs and starts the build in the
   background. Returns `{:error, message}` when something is missing.
   """
-  def build_song(%Scope{} = scope, %Song{} = song) do
+  def build_song(%Scope{} = scope, %Song{} = song, directions \\ %{}) do
     authorize!(scope, song)
 
     cond do
+      not is_map(directions) or not Enum.all?(directions, fn {_, value} -> is_binary(value) end) ->
+        {:error, "We were not able to save your descriptions. Please review and try again."}
+
       melody_notes(song) == [] ->
         {:error, "Record a melody first. It is the heart of your song."}
 
@@ -170,9 +173,21 @@ defmodule MelodyStudio.Studio do
 
       true ->
         Repo.transact(fn ->
+          song = Repo.one!(from s in Song, where: s.id == ^song.id, lock: "FOR UPDATE")
+
+          if song.status in ["arranging", "generating"],
+            do: Repo.rollback("Your song is already being built. Please wait until it is ready.")
+
+          directions = Map.take(directions, ["song" | song.instruments])
+
           with {:ok, song} <-
                  song
-                 |> Song.system_changeset(%{status: "arranging", error: nil, mix_suggestion: nil})
+                 |> Song.system_changeset(%{
+                   status: "arranging",
+                   error: nil,
+                   mix_suggestion: nil,
+                   directions: directions
+                 })
                  |> Repo.update(),
                {:ok, _job} <- %{song_id: song.id} |> ArrangeSong.new() |> Oban.insert() do
             {:ok, song}
@@ -217,11 +232,18 @@ defmodule MelodyStudio.Studio do
             })
           end)
 
-        if stems?, do: Enum.each(tracks, &enqueue_stem!/1)
+        Enum.each(tracks, fn track ->
+          new_take!(
+            track,
+            song.directions["song"],
+            song.directions[track.instrument],
+            track.prompt
+          )
+        end)
 
         song
         |> Song.system_changeset(%{
-          arrangement: plan,
+          arrangement: Map.put(plan, "directions", song.directions),
           status: if(stems? and tracks != [], do: "generating", else: "ready")
         })
         |> Repo.update()
@@ -244,9 +266,20 @@ defmodule MelodyStudio.Studio do
 
   def mark_build_failed(song_id, message) do
     with %Song{} = song <- Repo.get(Song, song_id) do
-      song
-      |> Song.system_changeset(%{status: "failed", error: message})
-      |> Repo.update()
+      Repo.transact(fn ->
+        for instrument <- song.instruments do
+          Repo.insert!(%Take{
+            song_id: song_id,
+            instrument: instrument,
+            song_description: song.directions["song"],
+            description: song.directions[instrument]
+          })
+        end
+
+        song
+        |> Song.system_changeset(%{status: "failed", error: message})
+        |> Repo.update()
+      end)
       |> notify()
     end
   end
@@ -257,8 +290,60 @@ defmodule MelodyStudio.Studio do
     |> Repo.insert!()
   end
 
-  defp enqueue_stem!(track) do
-    %{track_id: track.id} |> GenerateStem.new() |> Oban.insert!()
+  defp new_take!(track, song_description, description, prompt) do
+    take =
+      Repo.insert!(%Take{
+        song_id: track.song_id,
+        track_id: track.id,
+        instrument: track.instrument,
+        song_description: song_description,
+        description: description,
+        prompt: prompt
+      })
+
+    if track.status == "pending" do
+      %{track_id: track.id, take_id: take.id} |> GenerateStem.new() |> Oban.insert!()
+    end
+  end
+
+  def latest_take(track) do
+    Repo.one!(from t in Take, where: t.track_id == ^track.id, order_by: [desc: t.id], limit: 1)
+  end
+
+  def prepare_take(track, take, prompt) do
+    Repo.transact(fn ->
+      # Only the first worker may fill the draft. A retry must never edit history.
+      {1, _} =
+        Repo.update_all(
+          from(t in Take, where: t.id == ^take.id and is_nil(t.prompt) and is_nil(t.sent_at)),
+          set: [prompt: prompt]
+        )
+
+      take = %{take | prompt: prompt}
+      track |> Track.changeset(%{prompt: prompt}) |> Repo.update!()
+      {:ok, take}
+    end)
+  end
+
+  def mark_sent(take) do
+    case Repo.update_all(
+           from(t in Take,
+             join: track in Track,
+             on: t.track_id == track.id,
+             where: t.id == ^take.id and is_nil(t.sent_at) and track.status == "pending"
+           ),
+           set: [sent_at: DateTime.utc_now(:second)]
+         ) do
+      {1, _} -> :ok
+      _ -> {:error, :already_sent}
+    end
+  end
+
+  def record_prediction(track, take, id) do
+    Repo.transact(fn ->
+      take |> Ecto.Changeset.change(prediction_id: id) |> Repo.update!()
+      update_track_from_job(track, %{prediction_id: id, status: "generating"})
+    end)
   end
 
   ## Tracks
@@ -275,7 +360,8 @@ defmodule MelodyStudio.Studio do
     end
   end
 
-  def add_track(%Scope{} = scope, %Song{} = song, instrument) do
+  def add_track(%Scope{} = scope, %Song{} = song, instrument, description \\ "")
+      when is_binary(description) do
     authorize!(scope, song)
 
     cond do
@@ -286,11 +372,15 @@ defmodule MelodyStudio.Studio do
         {:error, "Please choose an instrument from the list."}
 
       true ->
-        stems? = MelodyStudio.Stems.configured?()
+        song_description = get_in(song.arrangement, ["directions", "song"])
+
+        directed? = Take.directed?(description) or Take.directed?(song_description)
+
         position = (song.tracks |> Enum.map(& &1.position) |> Enum.max(fn -> 0 end)) + 1
 
         prompt =
-          MelodyStudio.AI.default_prompt(song, instrument, song.arrangement["sections"] || [])
+          unless directed?,
+            do: AI.default_prompt(song, instrument, song.arrangement["sections"] || [])
 
         Repo.transact(fn ->
           track =
@@ -298,11 +388,11 @@ defmodule MelodyStudio.Studio do
               instrument: instrument,
               role: MelodyStudio.Studio.Catalog.default_role(instrument),
               prompt: prompt,
-              status: if(stems?, do: "pending", else: "sketch"),
+              status: if(Stems.configured?(), do: "pending", else: "sketch"),
               position: position
             })
 
-          if stems?, do: enqueue_stem!(track)
+          new_take!(track, song_description, description, prompt)
           {:ok, track}
         end)
         |> tap(fn _ -> refresh_song_status(song.id) end)
@@ -324,10 +414,25 @@ defmodule MelodyStudio.Studio do
     end
   end
 
-  def regenerate_track(%Scope{} = scope, %Song{} = song, track_id) do
+  def regenerate_track(%Scope{} = scope, %Song{} = song, track_id, description \\ "")
+      when is_binary(description) do
     authorize!(scope, song)
-    track = get_track!(song, track_id)
 
+    Repo.transact(fn ->
+      track =
+        Repo.one!(
+          from t in Track, where: t.song_id == ^song.id and t.id == ^track_id, lock: "FOR UPDATE"
+        )
+
+      regenerate(track, description)
+    end)
+    |> tap(fn
+      {:ok, _} -> refresh_song_status(song.id)
+      _ -> :ok
+    end)
+  end
+
+  defp regenerate(track, description) do
     cond do
       Track.melody?(track) ->
         {:error, "Your melody is played from your recording, so there is nothing to make again."}
@@ -339,16 +444,18 @@ defmodule MelodyStudio.Studio do
         {:error, "AI audio is not set up on this server, so tracks use built-in sounds."}
 
       true ->
-        Repo.transact(fn ->
-          with {:ok, track} <-
-                 track
-                 |> Track.changeset(%{status: "pending", error: nil, prediction_id: nil})
-                 |> Repo.update() do
-            enqueue_stem!(track)
-            {:ok, track}
-          end
-        end)
-        |> tap(fn _ -> refresh_song_status(song.id) end)
+        previous = latest_take(track)
+        reuse? = not Take.directed?(description) or description == previous.description
+        description = if reuse?, do: previous.description, else: description
+        prompt = if reuse?, do: previous.prompt
+
+        with {:ok, track} <-
+               track
+               |> Track.changeset(%{status: "pending", error: nil, prediction_id: nil})
+               |> Repo.update() do
+          new_take!(track, previous.song_description, description, prompt)
+          {:ok, track}
+        end
     end
   end
 

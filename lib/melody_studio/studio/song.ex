@@ -2,7 +2,7 @@ defmodule MelodyStudio.Studio.Song do
   use Ecto.Schema
   import Ecto.Changeset
 
-  alias MelodyStudio.Studio.{Catalog, Melody, Track}
+  alias MelodyStudio.Studio.{Catalog, Melody, Take, Track}
 
   @statuses ~w(draft arranging generating ready failed)
 
@@ -14,6 +14,7 @@ defmodule MelodyStudio.Studio.Song do
     field :instruments, {:array, :string}, default: []
     field :rhythm, :map
     field :rhythm_ideas, {:array, :map}, default: []
+    field :directions, :map, default: %{}
     field :arrangement, :map
     field :status, :string, default: "draft"
     field :error, :string
@@ -22,6 +23,7 @@ defmodule MelodyStudio.Studio.Song do
     belongs_to :user, MelodyStudio.Accounts.User
     has_one :melody, Melody
     has_many :tracks, Track, preload_order: [asc: :position, asc: :id]
+    has_many :takes, Take, preload_order: [desc: :id]
 
     timestamps(type: :utc_datetime)
   end
@@ -62,7 +64,15 @@ defmodule MelodyStudio.Studio.Song do
   @doc "Changeset for internal fields that the app writes (never the user directly)."
   def system_changeset(song, attrs) do
     song
-    |> cast(attrs, [:rhythm, :rhythm_ideas, :arrangement, :status, :error, :mix_suggestion])
+    |> cast(attrs, [
+      :rhythm,
+      :rhythm_ideas,
+      :directions,
+      :arrangement,
+      :status,
+      :error,
+      :mix_suggestion
+    ])
     |> validate_inclusion(:status, @statuses)
   end
 end
