@@ -7,9 +7,12 @@ defmodule MelodyStudio.Workers.GenerateStem do
   use Oban.Worker,
     queue: :generation,
     max_attempts: 5,
-    unique: [keys: [:track_id], states: [:available, :scheduled, :executing, :retryable]]
+    unique: [
+      keys: [:track_id, :take_id],
+      states: [:available, :scheduled, :executing, :retryable]
+    ]
 
-  alias MelodyStudio.{Stems, Storage, Studio}
+  alias MelodyStudio.{AI, Stems, Storage, Studio}
   alias MelodyStudio.Studio.Track
 
   @poll_seconds 5
@@ -19,14 +22,15 @@ defmodule MelodyStudio.Workers.GenerateStem do
   def perform(%Oban.Job{args: %{"track_id" => track_id}} = job) do
     case Studio.get_track_for_job(track_id) do
       %Track{status: status} = track when status in ["pending", "generating"] ->
-        run(track, job)
+        take = Studio.latest_take(track)
+        if Map.get(job.args, "take_id", take.id) == take.id, do: run(track, take, job), else: :ok
 
       _ ->
         :ok
     end
   end
 
-  defp run(track, job) do
+  defp run(track, take, job) do
     cond do
       not Stems.configured?() ->
         Studio.update_track_from_job(track, %{status: "sketch"})
@@ -35,30 +39,44 @@ defmodule MelodyStudio.Workers.GenerateStem do
       timed_out?(job) ->
         fail(track, "Making this track took too long. Please try again.")
 
-      is_nil(track.prediction_id) ->
-        start(track, job)
+      track.prediction_id ->
+        poll(track, job)
+
+      is_nil(take.prompt) ->
+        with {:ok, prompt} <- AI.track_prompt(track.song, track, take),
+             {:ok, take} <- Studio.prepare_take(track, take, prompt) do
+          start(track, take)
+        else
+          _ -> prompt_failed(track)
+        end
+
+      AI.valid_prompt?(take.prompt) ->
+        start(track, take)
 
       true ->
-        poll(track, job)
+        prompt_failed(track)
     end
   end
 
-  defp start(track, job) do
-    song = track.song
+  defp prompt_failed(track) do
+    fail(track, "Failed to prepare this track. We saved your description. Try again, please.")
+  end
 
+  defp start(track, take) do
     request = %{
-      prompt: track.prompt,
-      duration: duration(song),
-      melody_audio: melody_audio(song)
+      prompt: take.prompt,
+      duration: duration(track.song),
+      melody_audio: melody_audio(track.song)
     }
 
-    case Stems.start(request) do
+    # A lost response can mean a prediction was already billed. Never submit twice.
+    case Stems.start(request, fn -> Studio.mark_sent(take) end) do
       {:ok, id} ->
-        Studio.update_track_from_job(track, %{prediction_id: id, status: "generating"})
+        Studio.record_prediction(track, take, id)
         {:snooze, @poll_seconds}
 
-      {:error, reason} ->
-        retry_or_fail(track, job, reason)
+      {:error, _} ->
+        fail(track, "The AI music service did not answer. Please try again later.")
     end
   end
 

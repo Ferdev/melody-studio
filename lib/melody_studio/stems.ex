@@ -24,6 +24,19 @@ defmodule MelodyStudio.Stems do
 
   @callback configured?() :: boolean()
 
+  @callback prompt_guidance() :: String.t()
+  @doc "Providers with an upload step call the function just before submitting the prompt."
+  @callback start(request(), (-> :ok | {:error, term()})) :: {:ok, String.t()} | {:error, term()}
+  @optional_callbacks prompt_guidance: 0, start: 2
+
+  def prompt_guidance do
+    module = provider()
+
+    if Code.ensure_loaded?(module) and function_exported?(module, :prompt_guidance, 0),
+      do: module.prompt_guidance(),
+      else: "Write a concise music generation prompt."
+  end
+
   def provider do
     Application.get_env(:melody_studio, __MODULE__, [])
     |> Keyword.get(:provider, MelodyStudio.Stems.Replicate)
@@ -31,6 +44,17 @@ defmodule MelodyStudio.Stems do
 
   def configured?, do: provider().configured?()
   def start(request), do: provider().start(request)
+
+  def start(request, before_submit) do
+    module = provider()
+
+    if Code.ensure_loaded?(module) and function_exported?(module, :start, 2) do
+      module.start(request, before_submit)
+    else
+      with :ok <- before_submit.(), do: module.start(request)
+    end
+  end
+
   def status(id), do: provider().status(id)
   def download(url), do: provider().download(url)
 

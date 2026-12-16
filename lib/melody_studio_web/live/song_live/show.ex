@@ -42,6 +42,7 @@ defmodule MelodyStudioWeb.SongLive.Show do
         ai?={@ai?}
         stems?={@stems?}
         uploads={@uploads}
+        directions={@directions}
       />
       <.mix_step
         :if={@step == "mix"}
@@ -61,6 +62,7 @@ defmodule MelodyStudioWeb.SongLive.Show do
     {:ok,
      socket
      |> assign(:page_title, song.title)
+     |> assign(:directions, song.directions)
      |> assign(:ai?, AI.configured?())
      |> assign(:stems?, Stems.configured?())
      |> assign(:rhythm_loading?, false)
@@ -186,14 +188,25 @@ defmodule MelodyStudioWeb.SongLive.Show do
 
   ## Build
 
+  # Keep the draft in the LiveView through both the WAV upload and the
+  # browser's fallback build event. Only the Build action commits it.
+  def handle_event("edit_directions", %{"directions" => directions}, socket) do
+    {:noreply, assign(socket, :directions, directions)}
+  end
+
   def handle_event("validate_upload", _params, socket), do: {:noreply, socket}
 
   def handle_event("build_song", _params, socket) do
     {:noreply, build(socket)}
   end
 
-  def handle_event("add_track", %{"instrument" => instrument}, socket) do
-    case Studio.add_track(scope(socket), socket.assigns.song, instrument) do
+  def handle_event("add_track", %{"instrument" => instrument} = params, socket) do
+    case Studio.add_track(
+           scope(socket),
+           socket.assigns.song,
+           instrument,
+           params["description"] || ""
+         ) do
       {:ok, _track} ->
         {:noreply,
          socket
@@ -225,8 +238,13 @@ defmodule MelodyStudioWeb.SongLive.Show do
     end
   end
 
-  def handle_event("regenerate_track", %{"id" => id}, socket) do
-    case Studio.regenerate_track(scope(socket), socket.assigns.song, id) do
+  def handle_event("regenerate_track", %{"track_id" => id} = params, socket) do
+    case Studio.regenerate_track(
+           scope(socket),
+           socket.assigns.song,
+           id,
+           params["description"] || ""
+         ) do
       {:ok, _track} ->
         {:noreply,
          socket |> put_flash(:info, "The AI is recording this track again.") |> reload()}
@@ -351,7 +369,7 @@ defmodule MelodyStudioWeb.SongLive.Show do
   end
 
   defp build(socket) do
-    case Studio.build_song(scope(socket), reload(socket).assigns.song) do
+    case Studio.build_song(scope(socket), reload(socket).assigns.song, socket.assigns.directions) do
       {:ok, _song} ->
         reload(socket)
 

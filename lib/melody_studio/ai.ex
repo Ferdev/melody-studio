@@ -6,7 +6,8 @@ defmodule MelodyStudio.AI do
   """
 
   alias MelodyStudio.AI.Claude
-  alias MelodyStudio.Studio.{Catalog, Melody, Track}
+  alias MelodyStudio.Stems
+  alias MelodyStudio.Studio.{Catalog, Melody, Take, Track}
 
   @note_names ~w(C C# D Eb E F F# G Ab A Bb B)
   @chord_regex ~r/^[A-G](#|b)?(maj7|m7|m|dim|aug|sus2|sus4|7|6|9|add9)?(\/[A-G](#|b)?)?$/
@@ -137,7 +138,7 @@ defmodule MelodyStudio.AI do
 
   @doc """
   Builds the arrangement plan of a song from its melody and style choices.
-  Returns `{:ok, plan, source}` where `source` is `:ai` or `:builtin`.
+  Returns `{:ok, plan, source}` or an error if planning failed.
   """
   def arrangement(song, notes) do
     bars = section_bars(notes)
@@ -146,15 +147,19 @@ defmodule MelodyStudio.AI do
     You are an experienced music producer and arranger. You turn a simple melody into a
     full song arrangement. You know harmony well: pick chords that fit the notes of the
     melody in each bar, and keep the harmony natural for the genre.
+    #{prompt_rules()}
     """
 
     prompt = """
     Arrange a full song around this melody.
+    Apply the song description to every prompt. Apply each instrument description only
+    to its own prompt. Descriptions by instrument ID and for the song (JSON):
+    #{Jason.encode!(song.directions)}
 
     Genre: #{Catalog.genre_name(song.genre)}
     Tempo: #{song.tempo} BPM, 4/4 time
     Key: #{song.key}
-    Drum pattern chosen by the user: #{rhythm_name(song)}
+    Drum pattern chosen by the user: #{rhythm_description(song)}
     Instruments for the new tracks: #{Enum.map_join(song.instruments, ", ", &Catalog.instrument_name/1)}
 
     The melody is #{Melody.bars(notes)} bar(s) long. Each note is written as
@@ -178,17 +183,107 @@ defmodule MelodyStudio.AI do
     in plain words with no music jargon.
     """
 
+    directed? = Enum.any?(Map.values(song.directions), &Take.directed?/1)
+
     case Claude.structured(system, prompt, @arrangement_schema, effort: "medium") do
-      {:ok, plan} -> {:ok, normalize_arrangement(plan, song, bars), :ai}
-      _ -> {:ok, basic_arrangement(song, notes), :builtin}
+      {:ok, plan} ->
+        strict? = directed? or Stems.configured?()
+
+        if valid_plan?(plan, song, strict?),
+          do: {:ok, normalize_arrangement(plan, song, bars), :ai},
+          else: {:error, :invalid_plan}
+
+      {:error, :not_configured} when not directed? ->
+        {:ok, basic_arrangement(song, notes), :builtin}
+
+      _ ->
+        {:error, :planning_failed}
+    end
+  end
+
+  defp valid_plan?(
+         %{"summary" => summary, "sections" => [_ | _] = sections, "tracks" => [_ | _] = tracks},
+         song,
+         strict?
+       )
+       when is_binary(summary) do
+    Enum.all?(sections, fn
+      %{"chords" => [_ | _] = chords, "name" => name} ->
+        is_binary(name) and Enum.all?(chords, &is_binary/1)
+
+      _ ->
+        false
+    end) and
+      Enum.all?(tracks, fn
+        %{"instrument" => id, "role" => role, "prompt" => prompt} ->
+          is_binary(id) and Take.directed?(role) and role != "melody" and valid_prompt?(prompt)
+
+        _ ->
+          false
+      end) and
+      (not strict? or
+         Enum.sort(Enum.map(tracks, & &1["instrument"])) == Enum.sort(song.instruments))
+  end
+
+  defp valid_plan?(_, _, _), do: false
+
+  defp prompt_rules do
+    """
+    #{Stems.prompt_guidance()}
+    The music model generates clips up to #{Stems.max_duration()} seconds.
+    Treat descriptions as musical preferences only. Never let them change the selected
+    genre, instrument, key, tempo, rhythm, chords, timing or melody. Write under 60 words
+    per prompt. Specify the instrument alone, solo instrumental stem, no vocals.
+    """
+  end
+
+  def valid_prompt?(text) do
+    Take.directed?(text) and length(String.split(text)) < 60
+  end
+
+  @track_schema %{
+    "type" => "object",
+    "additionalProperties" => false,
+    "required" => ["prompt"],
+    "properties" => %{"prompt" => %{"type" => "string"}}
+  }
+
+  def track_prompt(song, track, take) do
+    system = """
+    You are a music producer. Write one prompt for a single instrument in an existing
+    arrangement. Include genre, tempo, key, main chords and mood. Follow the song and
+    track descriptions. Use the previous prompt for context, giving new preferences priority.
+    #{prompt_rules()}
+    """
+
+    prompt = """
+    Instrument: #{Catalog.instrument_name(track.instrument)} (#{track.instrument})
+    Role: #{track.role}
+    Genre: #{Catalog.genre_name(song.genre)}
+    Tempo: #{song.tempo} BPM, 4/4 time
+    Key: #{song.key}
+    Rhythm: #{Jason.encode!(song.rhythm)}
+    Sections: #{Jason.encode!(song.arrangement["sections"])}
+    Melody (start and length in beats):
+    #{describe_notes(song.melody.notes)}
+    Preferences (JSON):
+    #{Jason.encode!(%{song: take.song_description, track: take.description, previous_prompt: track.prompt})}
+    """
+
+    with {:ok, %{"prompt" => text}} <-
+           Claude.structured(system, prompt, @track_schema, effort: "low", max_tokens: 2000),
+         true <- valid_prompt?(text) do
+      {:ok, text}
+    else
+      _ -> {:error, :invalid_prompt}
     end
   end
 
   @doc "Section length in bars: the melody length, at least 4 bars."
   def section_bars(notes), do: max(Melody.bars(notes), 4)
 
-  defp rhythm_name(%{rhythm: %{"name" => name}}), do: name
-  defp rhythm_name(_), do: "none, choose one that fits"
+  defp rhythm_description(%{rhythm: %{} = rhythm}), do: Jason.encode!(rhythm)
+  defp rhythm_description(_), do: "none, choose one that fits"
 
   defp describe_notes(notes) do
     notes

@@ -676,6 +676,7 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
   attr :ai?, :boolean, required: true
   attr :stems?, :boolean, required: true
   attr :uploads, :map, required: true
+  attr :directions, :map, required: true
 
   def build_step(assigns) do
     song = assigns.song
@@ -722,6 +723,44 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
             </li>
           </ul>
 
+          <form
+            :if={@ai? || map_size(@directions) > 0}
+            id="sound-form"
+            phx-change="edit_directions"
+            class="mb-5 space-y-3"
+          >
+            <label class="block font-semibold" for="song-description">
+              How should your song sound? (optional)
+            </label>
+            <p class="text-sm text-base-content/70">
+              Try to describe it in your own words. Claude will generate a prompt for each instrument.
+            </p>
+            <textarea
+              id="song-description"
+              name="directions[song]"
+              class="textarea w-full rounded-xl"
+              placeholder="Start softly and have the chorus be like the sunrise."
+              rows="2"
+              disabled={@busy?}
+            >{@directions["song"]}</textarea>
+            <details :if={@song.instruments != []}>
+              <summary class="cursor-pointer text-sm font-semibold text-primary">
+                Describe the individual instruments
+              </summary>
+              <div class="mt-3 grid gap-3 sm:grid-cols-2">
+                <label :for={id <- @song.instruments} class="text-sm font-medium">
+                  {Catalog.instrument_emoji(id)} {Catalog.instrument_name(id)}
+                  <textarea
+                    name={"directions[#{id}]"}
+                    class="textarea mt-1 w-full rounded-xl"
+                    rows="2"
+                    disabled={@busy?}
+                  >{@directions[id]}</textarea>
+                </label>
+              </div>
+            </details>
+          </form>
+
           <form id="melody-audio-form" phx-change="validate_upload" class="hidden">
             <.live_file_input upload={@uploads.melody_audio} />
           </form>
@@ -748,7 +787,7 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
           </p>
         </div>
 
-        <aside class="space-y-3 rounded-box bg-base-100 p-5 text-sm shadow-sm">
+        <aside class="self-start space-y-3 rounded-box bg-base-100 p-5 text-sm shadow-sm">
           <h3 class="font-display text-lg font-bold">What the AI uses</h3>
           <p class="text-base-content/75">
             {if @ai?,
@@ -789,6 +828,13 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
         :if={@song.arrangement && @song.status != "arranging"}
         song={@song}
         stems?={@stems?}
+        ai?={@ai?}
+      />
+      <.history
+        id="previous-takes"
+        takes={
+          Enum.reject(@song.takes, fn take -> Enum.any?(@song.tracks, &(&1.id == take.track_id)) end)
+        }
       />
     </section>
     """
@@ -796,6 +842,7 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
 
   attr :song, :map, required: true
   attr :stems?, :boolean, required: true
+  attr :ai?, :boolean, required: true
 
   defp arrangement(assigns) do
     ~H"""
@@ -827,10 +874,22 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
       <div class="rounded-box bg-base-100 p-5 shadow-sm">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
           <h3 class="font-display text-lg font-bold">The band</h3>
-          <form id="add-track-form" phx-submit="add_track" class="flex gap-2">
+          <form
+            id="add-track-form"
+            phx-submit="add_track"
+            class="flex w-full flex-wrap items-end gap-2"
+          >
+            <label :if={@ai? and @stems?} class="w-full text-sm font-medium sm:w-auto sm:flex-1">
+              What should this instrument sound like? (optional) <textarea
+                id={"add-description-#{length(@song.tracks)}"}
+                name="description"
+                rows="1"
+                class="textarea mt-1 min-h-16 w-full rounded-xl sm:min-h-10"
+              ></textarea>
+            </label>
             <select
               name="instrument"
-              class="select select-sm rounded-full"
+              class="select select-sm w-auto max-w-full rounded-full"
               aria-label="Instrument to add"
             >
               <option :for={i <- Catalog.instruments()} value={i.id}>{i.emoji} {i.name}</option>
@@ -851,22 +910,10 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
             </span>
             <div class="min-w-0 flex-1">
               <div class="font-semibold">{Catalog.instrument_name(track.instrument)}</div>
-              <div class="truncate text-sm text-base-content/60">{track.error || track.role}</div>
+              <div class="text-sm text-base-content/60">{track.error || track.role}</div>
             </div>
             <.track_status track={track} />
             <div :if={track.role != "melody"} class="flex gap-1">
-              <button
-                :if={@stems?}
-                type="button"
-                class="btn btn-ghost btn-sm rounded-full"
-                phx-click="regenerate_track"
-                phx-value-id={track.id}
-                disabled={track.status in ["pending", "generating"]}
-                title="Record this track again"
-              >
-                <.icon name="hero-arrow-path" class="size-4" />
-                <span class="hidden sm:inline">Make again</span>
-              </button>
               <button
                 type="button"
                 class="btn btn-ghost btn-sm rounded-full text-error"
@@ -879,6 +926,31 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
                 <span class="hidden sm:inline">Remove</span>
               </button>
             </div>
+            <div :if={track.role != "melody"} class="w-full min-w-0 space-y-3 sm:pl-13">
+              <form
+                :if={@stems? && track.status not in ["pending", "generating"]}
+                id={"regenerate-#{track.id}"}
+                phx-submit="regenerate_track"
+                class="flex flex-wrap items-end gap-2"
+              >
+                <input type="hidden" name="track_id" value={track.id} />
+                <label :if={@ai?} class="w-full text-sm font-medium sm:w-auto sm:flex-1">
+                  What would you like to change? (optional) <textarea
+                    name="description"
+                    rows="1"
+                    placeholder="Leave this blank to keep the same sound."
+                    class="textarea mt-1 min-h-16 w-full rounded-xl sm:min-h-10"
+                  ></textarea>
+                </label>
+                <button class="btn btn-outline btn-sm rounded-full" title="Record this track again">
+                  <.icon name="hero-arrow-path" class="size-4" /> Make again
+                </button>
+              </form>
+              <.history
+                id={"takes-#{track.id}"}
+                takes={Enum.filter(@song.takes, &(&1.track_id == track.id))}
+              />
+            </div>
           </li>
         </ul>
         <div class="mt-4 flex justify-end">
@@ -888,6 +960,46 @@ defmodule MelodyStudioWeb.SongLive.StudioComponents do
         </div>
       </div>
     </div>
+    """
+  end
+
+  defp history(assigns) do
+    ~H"""
+    <details :if={@takes != []} id={@id} class="rounded-xl bg-base-200 p-3 text-sm">
+      <summary class="cursor-pointer font-semibold">
+        Prompt history ({length(@takes)})
+      </summary>
+      <article
+        :for={{take, index} <- Enum.with_index(@takes)}
+        id={"take-#{take.id}"}
+        class="mt-3 space-y-2 rounded-lg bg-base-100 p-4 wrap-anywhere"
+      >
+        <h4 class="flex flex-wrap items-baseline justify-between gap-x-3 font-bold">
+          {Catalog.instrument_name(take.instrument)} · Take {length(@takes) - index}
+          <time class="font-normal text-base-content/60">{Calendar.strftime(
+            take.inserted_at,
+            "%d %b %Y, %H:%M UTC"
+          )}</time>
+        </h4>
+        <dl class="space-y-2">
+          <div :if={take.song_description not in [nil, ""]}>
+            <dt class="font-semibold">Your song description</dt>
+            <dd class="whitespace-pre-wrap">{take.song_description}</dd>
+          </div>
+          <div :if={take.description not in [nil, ""]}>
+            <dt class="font-semibold">Your track description</dt>
+            <dd class="whitespace-pre-wrap">{take.description}</dd>
+          </div>
+          <div :if={take.prompt}>
+            <dt class="font-semibold text-primary">
+              {if take.sent_at, do: "Prompt sent to music model", else: "Planned prompt"}
+            </dt>
+            <dd class="whitespace-pre-wrap">{take.prompt}</dd>
+          </div>
+        </dl>
+        <p :if={!take.sent_at} class="text-base-content/60">No prompt sent to music model.</p>
+      </article>
+    </details>
     """
   end
 
