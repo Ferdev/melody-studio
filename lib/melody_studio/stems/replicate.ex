@@ -17,8 +17,17 @@ defmodule MelodyStudio.Stems.Replicate do
   def configured?, do: is_binary(token()) and token() != ""
 
   @impl true
-  def start(%{prompt: prompt, duration: duration} = request) do
-    with {:ok, melody_url} <- upload_melody(request[:melody_audio]) do
+  def prompt_guidance do
+    "For MusicGen stereo-melody-large, describe the sound, playing style and mood in concrete musical terms. The supplied audio guides the melody."
+  end
+
+  @impl true
+  def start(request), do: start(request, fn -> :ok end)
+
+  @impl true
+  def start(%{prompt: prompt, duration: duration} = request, before_submit) do
+    with {:ok, melody_url} <- upload_melody(request[:melody_audio]),
+         :ok <- before_submit.() do
       input =
         %{
           "model_version" => "stereo-melody-large",
@@ -30,9 +39,13 @@ defmodule MelodyStudio.Stems.Replicate do
         }
         |> maybe_put("input_audio", melody_url)
 
-      case post("/predictions", json: %{"version" => version(), "input" => input}) do
-        {:ok, %{status: status, body: %{"id" => id}}} when status in 200..201 -> {:ok, id}
-        other -> error(other)
+      case post("/predictions", retry: false, json: %{"version" => version(), "input" => input}) do
+        {:ok, %{status: status, body: %{"id" => id}}}
+        when status in 200..201 and is_binary(id) and id != "" ->
+          {:ok, id}
+
+        other ->
+          error(other)
       end
     end
   end

@@ -68,11 +68,14 @@ defmodule MelodyStudio.AI.Claude do
     {:error, :too_long}
   end
 
-  defp handle_response({:ok, %Req.Response{status: 200, body: %{"content" => content}}}) do
+  defp handle_response({:ok, %Req.Response{status: 200, body: %{"content" => content}}})
+       when is_list(content) do
     text =
       content
-      |> Enum.filter(&(&1["type"] == "text"))
-      |> Enum.map_join("", & &1["text"])
+      |> Enum.map_join("", fn
+        %{"type" => "text", "text" => text} when is_binary(text) -> text
+        _ -> ""
+      end)
 
     case Jason.decode(text) do
       {:ok, %{} = json} -> {:ok, json}
